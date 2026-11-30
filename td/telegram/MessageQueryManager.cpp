@@ -3648,8 +3648,13 @@ void MessageQueryManager::load_calls_db_state() {
   if (value.empty()) {
     return;
   }
-  log_event_parse(calls_db_state_, value).ensure();
-  LOG(INFO) << "Save calls database state " << calls_db_state_.first_calls_database_message_id_by_index[0] << " ("
+  auto status = log_event_parse(calls_db_state_, value);
+  if (status.is_error()) {
+    LOG(ERROR) << "Failed to parse calls database state: " << status;
+    calls_db_state_ = CallsDbState();
+    return;
+  }
+  LOG(INFO) << "Load calls database state " << calls_db_state_.first_calls_database_message_id_by_index[0] << " ("
             << calls_db_state_.message_count_by_index[0] << ") "
             << calls_db_state_.first_calls_database_message_id_by_index[1] << " ("
             << calls_db_state_.message_count_by_index[1] << ")";
@@ -5515,7 +5520,7 @@ void MessageQueryManager::delete_reactions_by_sender(DialogId dialog_id, DialogI
 void MessageQueryManager::delete_reaction_by_sender(DialogId dialog_id, MessageId message_id, DialogId sender_dialog_id,
                                                     Promise<Unit> &&promise) {
   TRY_STATUS_PROMISE(promise, td_->dialog_manager_->check_dialog_access(dialog_id, true, AccessRights::Write,
-                                                                        "delete_reactions_by_sender"));
+                                                                        "delete_reaction_by_sender"));
   if (!td_->dialog_manager_->have_input_peer(sender_dialog_id, false, AccessRights::Know)) {
     return promise.set_error(400, "Reaction sender not found");
   }
