@@ -52,6 +52,7 @@
 #include "td/telegram/MessageTtl.h"
 #include "td/telegram/misc.h"
 #include "td/telegram/net/DcOptions.h"
+#include "td/telegram/NewsFeedManager.h"
 #include "td/telegram/NotificationManager.h"
 #include "td/telegram/NotificationSettingsManager.h"
 #include "td/telegram/NotificationSettingsScope.h"
@@ -1981,6 +1982,12 @@ void UpdatesManager::notify_speed_limited(bool is_upload) {
   send_closure(G()->td(), &Td::send_update, td_api::make_object<td_api::updateSpeedLimitNotification>(is_upload));
 }
 
+bool UpdatesManager::is_secret_chat_creation_update(int32 constructor_id, const telegram_api::Update *update) {
+  return constructor_id == telegram_api::updateEncryption::ID &&
+         static_cast<const telegram_api::updateEncryption *>(update)->chat_->get_id() !=
+             telegram_api::encryptedChatDiscarded::ID;
+}
+
 void UpdatesManager::process_get_difference_updates(
     vector<tl_object_ptr<telegram_api::Message>> &&new_messages,
     vector<tl_object_ptr<telegram_api::EncryptedMessage>> &&new_encrypted_messages,
@@ -2007,7 +2014,7 @@ void UpdatesManager::process_get_difference_updates(
       CHECK(!running_get_difference_);
     }
 
-    if (constructor_id == telegram_api::updateEncryption::ID) {
+    if (is_secret_chat_creation_update(constructor_id, update.get())) {
       on_update(move_tl_object_as<telegram_api::updateEncryption>(update), Promise<Unit>());
       CHECK(!running_get_difference_);
     }
@@ -2058,7 +2065,7 @@ void UpdatesManager::process_get_difference_updates(
 
   for (auto &encrypted_message : new_encrypted_messages) {
     send_closure(td_->secret_chats_manager_, &SecretChatsManager::on_new_message, std::move(encrypted_message),
-                 Promise<Unit>());
+                 add_qts(0));
   }
 
   process_updates(std::move(other_updates), true, Promise<Unit>());
@@ -2289,14 +2296,13 @@ void UpdatesManager::on_get_pts_update(int32 pts,
       break;
     }
     case telegram_api::updates_differenceEmpty::ID:
-    case telegram_api::updates_differenceTooLong::ID: {
+    case telegram_api::updates_differenceTooLong::ID:
       LOG(ERROR) << "Receive " << oneline(to_string(difference_ptr)) << " for request with PTS = " << pts - 1
                  << ", but have pending " << oneline(to_string(pending_pts_updates_.begin()->update))
                  << " with PTS = " << pending_pts_updates_.begin()->pts;
       break;
-      default:
-        UNREACHABLE();
-    }
+    default:
+      UNREACHABLE();
   }
 }
 
@@ -2775,7 +2781,7 @@ void UpdatesManager::on_pending_updates(vector<tl_object_ptr<telegram_api::Updat
         on_update(move_tl_object_as<telegram_api::updateFolderPeers>(update), get_promise());
         update = nullptr;
       }
-      if (id == telegram_api::updateEncryption::ID) {
+      if (is_secret_chat_creation_update(id, update.get())) {
         on_update(move_tl_object_as<telegram_api::updateEncryption>(update), get_promise());
         update = nullptr;
       }
@@ -4707,6 +4713,14 @@ void UpdatesManager::on_update(tl_object_ptr<telegram_api::updatePtsChanged> upd
 }
 
 void UpdatesManager::on_update(tl_object_ptr<telegram_api::updateEncryption> update, Promise<Unit> &&promise) {
+  if (update->chat_->get_id() == telegram_api::encryptedChatRequested::ID) {
+    SecretChatId secret_chat_id(static_cast<const telegram_api::encryptedChatRequested *>(update->chat_.get())->id_);
+    if (td_->user_manager_->have_secret_chat_force(secret_chat_id, "updateEncryption") &&
+        td_->user_manager_->get_secret_chat_state(secret_chat_id) == SecretChatState::Closed) {
+      LOG(ERROR) << "Ignore request for already closed " << secret_chat_id;
+      return promise.set_value(Unit());
+    }
+  }
   send_closure(td_->secret_chats_manager_, &SecretChatsManager::on_update_chat, std::move(update));
   promise.set_value(Unit());
 }
@@ -4718,8 +4732,8 @@ void UpdatesManager::on_update(tl_object_ptr<telegram_api::updateNewEncryptedMes
 
 void UpdatesManager::on_update(tl_object_ptr<telegram_api::updateEncryptedMessagesRead> update,
                                Promise<Unit> &&promise) {
-  td_->messages_manager_->read_secret_chat_outbox(SecretChatId(update->chat_id_), update->max_date_, update->date_);
-  promise.set_value(Unit());
+  td_->messages_manager_->read_secret_chat_outbox(SecretChatId(update->chat_id_), update->max_date_, update->date_,
+                                                  std::move(promise));
 }
 
 void UpdatesManager::on_update(tl_object_ptr<telegram_api::updatePrivacy> update, Promise<Unit> &&promise) {
@@ -5283,6 +5297,30 @@ void UpdatesManager::on_update(tl_object_ptr<telegram_api::updateBotWidgetCopyQu
   td_->widget_manager_->on_new_widget_copy_query(update->query_id_, std::move(update->query_type_),
                                                  UserId(update->user_id_), std::move(update->data_), update->widget_id_,
                                                  std::move(update->wallet_card_));
+  promise.set_value(Unit());
+}
+
+void UpdatesManager::on_update(tl_object_ptr<telegram_api::updateBotProfileWidget> update, Promise<Unit> &&promise) {
+  td_->user_manager_->on_update_bot_profile_widget(UserId(update->bot_id_), std::move(update->widget_));
+  promise.set_value(Unit());
+}
+
+void UpdatesManager::on_update(tl_object_ptr<telegram_api::updateBotProfileWidgetData> update,
+                               Promise<Unit> &&promise) {
+  td_->user_manager_->on_update_bot_profile_widget_chat_data(UserId(update->bot_id_), std::move(update->chat_data_));
+  promise.set_value(Unit());
+}
+
+void UpdatesManager::on_update(tl_object_ptr<telegram_api::updateBotProfileWidgetQuery> update,
+                               Promise<Unit> &&promise) {
+  td_->widget_manager_->on_new_bot_profile_widget_query(update->query_id_, std::move(update->query_type_),
+                                                        UserId(update->user_id_), std::move(update->data_),
+                                                        std::move(update->wallet_card_));
+  promise.set_value(Unit());
+}
+
+void UpdatesManager::on_update(tl_object_ptr<telegram_api::updateReadFeed> update, Promise<Unit> &&promise) {
+  td_->news_feed_manager_->on_update_read_feed(std::move(update));
   promise.set_value(Unit());
 }
 

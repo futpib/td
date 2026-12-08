@@ -184,8 +184,6 @@ OptionManager::OptionManager(Td *td)
   set_default_integer_option("checklist_task_count_max", is_test_dc ? 10 : 30);
   set_default_integer_option("suggested_post_star_count_min", 5);
   set_default_integer_option("suggested_post_star_count_max", 100000);
-  set_default_integer_option("suggested_post_gram_cent_count_min", 1);
-  set_default_integer_option("suggested_post_gram_cent_count_max", 1000000);
   set_default_integer_option("suggested_post_star_earnings_per_mille", 850);
   set_default_integer_option("suggested_post_gram_earnings_per_mille", 850);
   set_default_integer_option("million_gram_to_usd_rate", 3000000);
@@ -228,6 +226,14 @@ OptionManager::OptionManager(Td *td)
   set_default_integer_option("ton_wallet_gasless_transfer_amount_min", 100000000);
   set_default_integer_option("ton_wallet_gasless_transfer_daily_count_max", 0);
   set_default_integer_option("secondary_bot_username_count_max", 2);
+  set_default_integer_option("basic_group_size_max", is_test_dc ? 50 : 200);
+  set_default_integer_option("supergroup_size_max", is_test_dc ? 500 : 200000);
+  set_default_integer_option("forwarded_message_count_max", 100);
+  set_default_integer_option("call_connect_timeout_ms", 30000);
+  set_default_integer_option("call_packet_timeout_ms", 10000);
+  set_default_integer_option("chat_folder_new_chats_update_period", is_test_dc ? 60 : 300);
+  set_default_integer_option("story_viewers_expiration_delay", 86400);
+  set_default_integer_option("gift_resale_search_gift_count_max", 5);
 
   if (options.isset("my_phone_number") || !options.isset("my_id")) {
     update_premium_options();
@@ -261,6 +267,9 @@ OptionManager::OptionManager(Td *td)
   set_option_empty("can_craft_from_withdrawn_first_gift");
   set_option_empty("can_buy_onchain_fixed_price_gifts");
   set_option_empty("can_buy_onchain_gifts");
+  set_option_empty("gram_top_up_url");
+  set_option_empty("suggested_post_gram_cent_count_min");
+  set_option_empty("suggested_post_gram_cent_count_max");
 }
 
 OptionManager::~OptionManager() = default;
@@ -836,7 +845,7 @@ td_api::object_ptr<td_api::OptionValue> OptionManager::get_option_synchronously(
       break;
     case 'v':
       if (name == "version") {
-        return td_api::make_object<td_api::optionValueString>("1.8.71");
+        return td_api::make_object<td_api::optionValueString>("1.8.72");
       }
       break;
   }

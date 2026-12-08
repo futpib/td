@@ -25,6 +25,7 @@
 #include "td/telegram/MessageId.h"
 #include "td/telegram/MessageSearchFilter.h"
 #include "td/telegram/MessageSelfDestructType.h"
+#include "td/telegram/MessageSource.h"
 #include "td/telegram/MessageThreadInfo.h"
 #include "td/telegram/MessageTopic.h"
 #include "td/telegram/MessageViewer.h"
@@ -39,6 +40,7 @@
 #include "td/utils/common.h"
 #include "td/utils/FlatHashMap.h"
 #include "td/utils/FlatHashSet.h"
+#include "td/utils/HashTableUtils.h"
 #include "td/utils/Promise.h"
 #include "td/utils/Status.h"
 #include "td/utils/WaitFreeHashMap.h"
@@ -54,6 +56,7 @@ struct FormattedText;
 struct InputMedia;
 class MessageContent;
 struct MessageDbCallsResult;
+struct MessageDbDialogMessage;
 struct MessageSearchOffset;
 struct ReplyMarkup;
 class RichMessage;
@@ -217,7 +220,9 @@ class MessageQueryManager final : public Actor {
 
   void send_message_view_metrics(DialogId dialog_id, MessageId message_id, int32 time_in_view_ms,
                                  int32 active_time_in_view_ms, int32 height_to_viewport_ratio_per_mille,
-                                 int32 seen_range_ratio_per_mille, Promise<Unit> &&promise);
+                                 int32 seen_range_ratio_per_mille, MessageSource source,
+                                 td_api::object_ptr<td_api::newsfeedRecommendation> &&recommendation,
+                                 Promise<Unit> &&promise);
 
   void get_message_read_date_from_server(MessageFullId message_full_id,
                                          Promise<td_api::object_ptr<td_api::MessageReadDate>> &&promise);
@@ -355,6 +360,15 @@ class MessageQueryManager final : public Actor {
 
   void on_update_emoji_game_info(telegram_api::object_ptr<telegram_api::messages_EmojiGameInfo> &&game_info);
 
+  void delete_dialog_messages_from_database(DialogId dialog_id, MessageId max_message_id, const char *source);
+
+  void delete_dialog_messages_by_sender_from_database(DialogId dialog_id, DialogId sender_dialog_id,
+                                                      MessageId max_message_id);
+
+  void on_message_saved_to_database(DialogId dialog_id, MessageId message_id, DialogId sender_dialog_id);
+
+  bool is_message_pending_database_deletion(DialogId dialog_id, MessageId message_id, DialogId sender_dialog_id) const;
+
   void get_current_state(vector<td_api::object_ptr<td_api::Update>> &updates) const;
 
   void on_binlog_events(vector<BinlogEvent> &&events);
@@ -365,6 +379,7 @@ class MessageQueryManager final : public Actor {
   class DeleteAllChannelMessagesFromSenderOnServerLogEvent;
   class DeleteDialogHistoryOnServerLogEvent;
   class DeleteDialogMessagesByDateOnServerLogEvent;
+  class DeleteDialogMessagesFromDatabaseLogEvent;
   class DeleteMessagesOnServerLogEvent;
   class DeleteScheduledMessagesOnServerLogEvent;
   class DeleteEphemeralMessageOnServerLogEvent;
@@ -382,6 +397,31 @@ class MessageQueryManager final : public Actor {
   class UploadEphemeralMessageContentCallback;
 
   static constexpr int32 MAX_SEARCH_MESSAGES = 100;  // server-side limit
+
+  static constexpr int32 MAX_DATABASE_MESSAGE_DELETION_BATCH_SIZE = 100;
+
+  // deletion of messages sent by sender_dialog_id_ or of all messages if sender_dialog_id_ is invalid
+  struct DatabaseMessageDeletionKey {
+    DialogId dialog_id_;
+    DialogId sender_dialog_id_;
+
+    friend bool operator==(const DatabaseMessageDeletionKey &lhs, const DatabaseMessageDeletionKey &rhs) {
+      return lhs.dialog_id_ == rhs.dialog_id_ && lhs.sender_dialog_id_ == rhs.sender_dialog_id_;
+    }
+  };
+  struct DatabaseMessageDeletionKeyHash {
+    uint32 operator()(DatabaseMessageDeletionKey key) const {
+      return combine_hashes(DialogIdHash()(key.dialog_id_), DialogIdHash()(key.sender_dialog_id_));
+    }
+  };
+
+  // all messages with identifier not bigger than max_message_id_ must be deleted, except kept_message_ids_
+  struct DatabaseMessageDeletion {
+    MessageId max_message_id_;
+    vector<MessageId> kept_message_ids_;  // messages saved after the deletion was started
+    uint64 log_event_id_ = 0;
+    bool is_save_scheduled_ = false;
+  };
 
   struct BeingUploadedCover {
     BusinessConnectionId business_connection_id_;
@@ -413,6 +453,23 @@ class MessageQueryManager final : public Actor {
   void init();
 
   void tear_down() final;
+
+  void add_database_message_deletion(DatabaseMessageDeletionKey key, MessageId max_message_id);
+
+  void on_message_saved_to_database(DatabaseMessageDeletionKey key, MessageId message_id);
+
+  bool is_message_pending_database_deletion(DatabaseMessageDeletionKey key, MessageId message_id) const;
+
+  void schedule_save_database_message_deletion(DatabaseMessageDeletionKey key);
+
+  void save_database_message_deletion(DatabaseMessageDeletionKey key);
+
+  void run_database_message_deletion();
+
+  void on_get_database_messages_to_delete(DatabaseMessageDeletionKey key, MessageId max_message_id, double start_time,
+                                          Result<vector<MessageDbDialogMessage>> r_messages);
+
+  void on_database_message_deletion_pause_finished();
 
   static void on_send_message_view_metrics_timeout_callback(void *message_query_manager_ptr, int64 dialog_id_int);
 
@@ -570,6 +627,11 @@ class MessageQueryManager final : public Actor {
     int32 active_time_in_view_ms_ = 0;
     int32 height_to_viewport_ratio_per_mille_ = 0;
     int32 seen_range_ratio_per_mille_ = 0;
+    int64 recommendation_id_ = 0;
+    int32 recommendation_rank_ = 0;
+    string recommendation_role_;
+    string surface_;
+    int32 event_time_ = 0;
   };
   FlatHashMap<DialogId, vector<MessageViewMetrics>, DialogIdHash> pending_message_view_metrics_;
 
@@ -649,6 +711,10 @@ class MessageQueryManager final : public Actor {
   };
 
   CallsDbState calls_db_state_;
+
+  FlatHashMap<DatabaseMessageDeletionKey, unique_ptr<DatabaseMessageDeletion>, DatabaseMessageDeletionKeyHash>
+      database_message_deletions_;
+  bool is_database_message_deletion_running_ = false;  // a batch is being loaded or a pause after it hasn't ended
 
   Td *td_;
   ActorShared<> parent_;

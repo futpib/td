@@ -130,6 +130,7 @@
 #include "td/telegram/WebApp.hpp"
 #include "td/telegram/WebPageId.h"
 #include "td/telegram/WebPagesManager.h"
+#include "td/telegram/WidgetManager.h"
 
 #include "td/actor/actor.h"
 #include "td/actor/MultiPromise.h"
@@ -137,7 +138,6 @@
 #include "td/utils/algorithm.h"
 #include "td/utils/base64.h"
 #include "td/utils/emoji.h"
-#include "td/utils/Gzip.h"
 #include "td/utils/HttpUrl.h"
 #include "td/utils/logging.h"
 #include "td/utils/MimeType.h"
@@ -1986,15 +1986,6 @@ class MessageBotInvite final : public MessageContent {
     return MessageContentType::BotInvite;
   }
 };
-
-// returns empty string if the payload is invalid
-static string get_widget_html(Slice payload) {
-  auto html = gzdecode(payload).as_slice().str();
-  if (!check_utf8(html)) {
-    return string();
-  }
-  return html;
-}
 
 template <class StorerT>
 static void store(const MessageContent *content, StorerT &storer) {
@@ -5095,7 +5086,7 @@ InlineMessageContent create_inline_message_content(Td *td, FileId file_id,
     }
     case telegram_api::botInlineMessageWidget::ID: {
       auto inline_message = telegram_api::move_object_as<telegram_api::botInlineMessageWidget>(bot_inline_message);
-      auto html = get_widget_html(inline_message->payload_.as_slice());
+      auto html = WidgetManager::get_widget_html(inline_message->payload_.as_slice());
       if (html.empty()) {
         LOG(ERROR) << "Receive invalid inline widget payload";
       } else {
@@ -10835,7 +10826,7 @@ unique_ptr<MessageContent> get_message_content(Td *td, FormattedText message,
     }
     case telegram_api::messageMediaWidget::ID: {
       auto media = telegram_api::move_object_as<telegram_api::messageMediaWidget>(media_ptr);
-      auto html = get_widget_html(media->payload_.as_slice());
+      auto html = WidgetManager::get_widget_html(media->payload_.as_slice());
       if (html.empty()) {
         LOG(ERROR) << "Receive invalid widget payload";
         return make_unique<MessageUnsupported>();
@@ -12729,13 +12720,14 @@ td_api::object_ptr<td_api::MessageContent> get_message_content_object(
           return td_api::make_object<td_api::upgradedGiftOriginOnChainResale>(gram_amount);
         }
         if (m->from_offer) {
-          return td_api::make_object<td_api::upgradedGiftOriginOffer>(m->resale_price.get_gift_resale_price_object());
+          return td_api::make_object<td_api::upgradedGiftOriginOffer>(m->resale_price.get_gift_resale_price_object(td));
         }
         if (m->is_prepaid_upgrade) {
           return td_api::make_object<td_api::upgradedGiftOriginPrepaidUpgrade>();
         }
         if (!m->resale_price.is_empty()) {
-          return td_api::make_object<td_api::upgradedGiftOriginResale>(m->resale_price.get_gift_resale_price_object());
+          return td_api::make_object<td_api::upgradedGiftOriginResale>(
+              m->resale_price.get_gift_resale_price_object(td));
         }
         if (m->is_upgrade) {
           return td_api::make_object<td_api::upgradedGiftOriginUpgrade>(m->gift_message_id.get());
@@ -12866,7 +12858,12 @@ td_api::object_ptr<td_api::MessageContent> get_message_content_object(
     }
     case MessageContentType::SuggestBirthday: {
       const auto *m = static_cast<const MessageSuggestBirthday *>(content);
-      return td_api::make_object<td_api::messageSuggestBirthdate>(m->birthdate.get_birthdate_object());
+      auto birthdate = m->birthdate.get_birthdate_object();
+      if (birthdate == nullptr) {
+        LOG(ERROR) << "Have empty birthdate in " << message_id << " in " << dialog_id << " from " << source;
+        birthdate = td_api::make_object<td_api::birthdate>(1, 1, 0);
+      }
+      return td_api::make_object<td_api::messageSuggestBirthdate>(std::move(birthdate));
     }
     case MessageContentType::StarGiftPurchaseOffer: {
       const auto *m = static_cast<const MessageStarGiftPurchaseOffer *>(content);
@@ -12880,14 +12877,14 @@ td_api::object_ptr<td_api::MessageContent> get_message_content_object(
         return td_api::make_object<td_api::giftPurchaseOfferStatePending>();
       }();
       return td_api::make_object<td_api::messageUpgradedGiftPurchaseOffer>(
-          m->star_gift.get_upgraded_gift_object(td), std::move(state), m->price.get_gift_resale_price_object(),
+          m->star_gift.get_upgraded_gift_object(td), std::move(state), m->price.get_gift_resale_price_object(td),
           m->expires_at);
     }
     case MessageContentType::StarGiftPurchaseOfferDeclined: {
       const auto *m = static_cast<const MessageStarGiftPurchaseOfferDeclined *>(content);
       return td_api::make_object<td_api::messageUpgradedGiftPurchaseOfferRejected>(
-          m->star_gift.get_upgraded_gift_object(td), m->price.get_gift_resale_price_object(), m->offer_message_id.get(),
-          m->was_expired);
+          m->star_gift.get_upgraded_gift_object(td), m->price.get_gift_resale_price_object(td),
+          m->offer_message_id.get(), m->was_expired);
     }
     case MessageContentType::NewCreatorPending: {
       const auto *m = static_cast<const MessageNewCreatorPending *>(content);

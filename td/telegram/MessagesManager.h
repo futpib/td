@@ -233,7 +233,7 @@ class MessagesManager final : public Actor {
   void delete_secret_chat_history(SecretChatId secret_chat_id, bool remove_from_dialog_list, MessageId last_message_id,
                                   Promise<Unit> &&promise);
 
-  void read_secret_chat_outbox(SecretChatId secret_chat_id, int32 up_to_date, int32 read_date);
+  void read_secret_chat_outbox(SecretChatId secret_chat_id, int32 up_to_date, int32 read_date, Promise<Unit> &&promise);
 
   void on_update_secret_chat_state(SecretChatId secret_chat_id, SecretChatState state);
 
@@ -403,17 +403,21 @@ class MessagesManager final : public Actor {
 
   void read_history_inbox(DialogId dialog_id, MessageId max_message_id, int32 unread_count, const char *source);
 
+  void read_news_feed_dialogs(DialogFilterId dialog_filter_id, int32 max_date, DialogId max_dialog_id,
+                              MessageId max_message_id);
+
   void read_history_outbox(DialogId dialog_id, MessageId max_message_id, int32 read_date = -1);
 
   void delete_messages(DialogId dialog_id, const vector<MessageId> &message_ids, bool revoke, Promise<Unit> &&promise);
 
   void on_messages_deleted(DialogId dialog_id, const vector<MessageId> &message_ids);
 
+  void delete_database_messages(DialogId dialog_id, DialogId sender_dialog_id,
+                                vector<MessageDbDialogMessage> &&messages);
+
   void on_failed_message_deletion(DialogId dialog_id, const vector<int32> &server_message_ids);
 
   void on_failed_ephemeral_message_deletion(DialogId dialog_id, EphemeralMessageId ephemeral_message_id);
-
-  void on_scheduled_messages_deleted(DialogId dialog_id, const vector<MessageId> &message_ids);
 
   void on_failed_scheduled_message_deletion(DialogId dialog_id, const vector<MessageId> &message_ids);
 
@@ -456,6 +460,10 @@ class MessagesManager final : public Actor {
   MessageId get_dialog_last_read_inbox_message_id(DialogId dialog_id) const;
 
   bool get_dialog_has_last_message(DialogId dialog_id) const;
+
+  bool get_dialog_has_outgoing_messages(DialogId dialog_id) const;
+
+  bool get_dialog_is_marked_as_spam(DialogId dialog_id) const;
 
   DialogId get_dialog_default_send_message_as_dialog_id(DialogId dialog_id) const;
 
@@ -924,6 +932,8 @@ class MessagesManager final : public Actor {
   void hide_dialog_action_bar(DialogId dialog_id);
 
   void remove_dialog_action_bar(DialogId dialog_id, Promise<Unit> &&promise);
+
+  void on_dialog_marked_as_not_spam(DialogId dialog_id);
 
   void reload_dialog_action_bar(DialogId dialog_id, const char *source, bool is_repair = true);
 
@@ -1425,6 +1435,7 @@ class MessagesManager final : public Actor {
     bool is_forum_tabs = false;
     bool view_as_messages = false;
     bool is_marked_as_unread = false;
+    bool is_marked_as_spam = false;
     bool is_blocked = false;
     bool is_is_blocked_inited = false;
     bool is_blocked_for_stories = false;
@@ -2205,7 +2216,7 @@ class MessagesManager final : public Actor {
   void read_message_thread_history_on_server(Dialog *d, MessageId top_thread_message_id, MessageId max_message_id,
                                              MessageId last_message_id);
 
-  void read_secret_chat_outbox_inner(DialogId dialog_id, int32 up_to_date, int32 read_date);
+  void read_secret_chat_outbox_inner(DialogId dialog_id, int32 up_to_date, int32 read_date, Promise<Unit> &&promise);
 
   void set_dialog_max_unavailable_message_id(DialogId dialog_id, MessageId max_unavailable_message_id, bool from_update,
                                              const char *source);
@@ -2337,7 +2348,11 @@ class MessagesManager final : public Actor {
 
   void delete_all_dialog_notifications(Dialog *d, MessageId max_message_id, const char *source);
 
-  void delete_all_dialog_messages_from_database(Dialog *d, MessageId max_message_id, const char *source);
+  DialogId get_database_deletion_sender_dialog_id(DialogId dialog_id, const Message *m) const;
+
+  void delete_stale_database_message(Dialog *d, MessageId message_id, const Message *m);
+
+  void add_deleted_message_id(Dialog *d, MessageId message_id, const Message *m);
 
   void delete_message_from_database(Dialog *d, MessageId message_id, const Message *m, bool is_permanently_deleted,
                                     const char *source);
@@ -2378,7 +2393,9 @@ class MessagesManager final : public Actor {
                                           NotificationId prev_last_notification_id,
                                           Result<vector<Notification>> result);
 
-  void do_delete_message_log_event(const DeleteMessageLogEvent &log_event) const;
+  void do_delete_message_log_event(const DeleteMessageLogEvent &log_event);
+
+  void on_delete_message_log_event_finished(MessageFullId message_full_id, uint64 log_event_id);
 
   int64 get_message_reply_to_random_id(const Dialog *d, const Message *m) const;
 
@@ -2656,6 +2673,8 @@ class MessagesManager final : public Actor {
   void set_dialog_view_as_messages(Dialog *d, bool view_as_messages, const char *source);
 
   void set_dialog_is_marked_as_unread(Dialog *d, bool is_marked_as_unread);
+
+  void set_dialog_is_marked_as_spam(Dialog *d, bool is_marked_as_spam);
 
   void set_dialog_is_translatable(Dialog *d, bool is_translatable);
 
@@ -3335,6 +3354,7 @@ class MessagesManager final : public Actor {
     }
   };
   std::unordered_set<TtlNode, TtlNodeHash> ttl_nodes_;
+  FlatHashMap<DialogId, int32, DialogIdHash> pending_ttl_read_history_counts_;
   KHeap<double> ttl_heap_;
   Slot ttl_slot_;
 
@@ -3347,11 +3367,14 @@ class MessagesManager final : public Actor {
   FlatHashMap<int64, MessageFullId> being_sent_messages_;  // message_random_id -> message
 
   MessageHashMap<MessageId> update_message_ids_;  // new_message_id -> temporary_id
+
   FlatHashMap<EphemeralMessageFullId, MessageId, EphemeralMessageFullIdHash> update_ephemeral_message_ids_;
 
   FlatHashMap<MessageFullId, MessageId, MessageFullIdHash> messages_to_restore_;  // new_message_id -> temporary_id
 
   FlatHashMap<MessageFullId, vector<Promise<Unit>>, MessageFullIdHash> awaited_message_full_ids_;
+
+  MessageHashMap<vector<uint64>> delete_message_log_event_ids_;
 
   const char *debug_add_message_to_dialog_fail_reason_ = "";
 

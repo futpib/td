@@ -471,6 +471,99 @@ class SetWalletCardStickersQuery final : public Td::ResultHandler {
   }
 };
 
+class GetWalletStakingInfoQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::tonWalletStakingInfo>> promise_;
+
+ public:
+  explicit GetWalletStakingInfoQuery(Promise<td_api::object_ptr<td_api::tonWalletStakingInfo>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send() {
+    send_query(G()->net_query_creator().create(telegram_api::wallet_getStakingInfo()));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::wallet_getStakingInfo>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto info = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for GetWalletStakingInfoQuery: " << to_string(info);
+    promise_.set_value(td_api::make_object<td_api::tonWalletStakingInfo>(
+        info->halted_, info->deposits_closed_, max(0.0, info->apr_), max(static_cast<int64>(0), info->staked_),
+        max(static_cast<int64>(0), info->available_), max(static_cast<int64>(0), info->pending_ton_),
+        max(0, info->round_closes_at_)));
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
+static td_api::object_ptr<td_api::tonWalletStakingTransaction> get_ton_wallet_staking_transaction_object(
+    telegram_api::object_ptr<telegram_api::walletStakingPrepared> &&prepared) {
+  return td_api::make_object<td_api::tonWalletStakingTransaction>(std::move(prepared->destination_), prepared->value_,
+                                                                  prepared->body_.as_slice().str());
+}
+
+class StakeWalletQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::tonWalletStakingTransaction>> promise_;
+
+ public:
+  explicit StakeWalletQuery(Promise<td_api::object_ptr<td_api::tonWalletStakingTransaction>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(int64 amount, bool stake_all) {
+    send_query(G()->net_query_creator().create(telegram_api::wallet_stake(0, stake_all, amount)));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::wallet_stake>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto result = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for StakeWalletQuery: " << to_string(result);
+    promise_.set_value(get_ton_wallet_staking_transaction_object(std::move(result)));
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
+class UnstakeWalletQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::tonWalletStakingTransaction>> promise_;
+
+ public:
+  explicit UnstakeWalletQuery(Promise<td_api::object_ptr<td_api::tonWalletStakingTransaction>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(int64 amount, bool withdraw_all) {
+    send_query(G()->net_query_creator().create(telegram_api::wallet_unstake(0, withdraw_all, amount)));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::wallet_unstake>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto result = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for UnstakeWalletQuery: " << to_string(result);
+    promise_.set_value(get_ton_wallet_staking_transaction_object(std::move(result)));
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
 class GetTonWalletTransactionsQuery final : public Td::ResultHandler {
   Promise<td_api::object_ptr<td_api::tonWalletTransactions>> promise_;
 
@@ -2047,6 +2140,31 @@ void TonWalletManager::get_ton_wallet_card_background_gift_collection_names(
       full_split(G()->get_option_string("ton_wallet_card_background_gifts"), '\xFF')));
 }
 
+void TonWalletManager::get_ton_wallet_staking_info(
+    Promise<td_api::object_ptr<td_api::tonWalletStakingInfo>> &&promise) {
+  td_->create_handler<GetWalletStakingInfoQuery>(std::move(promise))->send();
+}
+
+void TonWalletManager::get_ton_wallet_stake_transaction(
+    int64 amount, bool stake_all, Promise<td_api::object_ptr<td_api::tonWalletStakingTransaction>> &&promise) {
+  if (stake_all) {
+    amount = 0;
+  } else if (amount <= 0) {
+    return promise.set_error(400, "Invalid amount specified");
+  }
+  td_->create_handler<StakeWalletQuery>(std::move(promise))->send(amount, stake_all);
+}
+
+void TonWalletManager::get_ton_wallet_unstake_transaction(
+    int64 amount, bool withdraw_all, Promise<td_api::object_ptr<td_api::tonWalletStakingTransaction>> &&promise) {
+  if (withdraw_all) {
+    amount = 0;
+  } else if (amount <= 0) {
+    return promise.set_error(400, "Invalid amount specified");
+  }
+  td_->create_handler<UnstakeWalletQuery>(std::move(promise))->send(amount, withdraw_all);
+}
+
 void TonWalletManager::set_ton_wallet_card_stickers(
     vector<td_api::object_ptr<td_api::inputTonWalletCardSticker>> &&stickers, const string &background_nft_address,
     Promise<td_api::object_ptr<td_api::tonWalletCard>> &&promise) {
@@ -2332,6 +2450,7 @@ td_api::object_ptr<td_api::tonWalletTransaction> TonWalletManager::get_ton_walle
     amount = -amount;
   }
   td_api::object_ptr<td_api::TonWalletTransactionType> onchain_gift_type;
+  td_api::object_ptr<td_api::TonWalletTransactionType> staking_type;
   switch (transaction->peer_->get_id()) {
     case telegram_api::walletTransactionPeerUser::ID: {
       auto peer = telegram_api::move_object_as<telegram_api::walletTransactionPeerUser>(transaction->peer_);
@@ -2432,6 +2551,23 @@ td_api::object_ptr<td_api::tonWalletTransaction> TonWalletManager::get_ton_walle
       }
       break;
     }
+    case telegram_api::walletTransactionPeerStaking::ID: {
+      auto peer = telegram_api::move_object_as<telegram_api::walletTransactionPeerStaking>(transaction->peer_);
+      switch (peer->action_->get_id()) {
+        case telegram_api::walletStakingActionDeposit::ID:
+          staking_type = td_api::make_object<td_api::tonWalletTransactionTypeStakingDeposit>(amount);
+          break;
+        case telegram_api::walletStakingActionWithdraw::ID:
+          staking_type = td_api::make_object<td_api::tonWalletTransactionTypeStakingWithdrawal>(amount);
+          break;
+        case telegram_api::walletStakingActionWithdrawPending::ID:
+          staking_type = td_api::make_object<td_api::tonWalletTransactionTypeStakingWithdrawalRequest>();
+          break;
+        default:
+          UNREACHABLE();
+      }
+      break;
+    }
     case telegram_api::walletTransactionPeerUnsupported::ID:
       break;
     default:
@@ -2446,6 +2582,9 @@ td_api::object_ptr<td_api::tonWalletTransaction> TonWalletManager::get_ton_walle
   auto type = [&]() -> td_api::object_ptr<td_api::TonWalletTransactionType> {
     if (onchain_gift_type != nullptr) {
       return std::move(onchain_gift_type);
+    }
+    if (staking_type != nullptr) {
+      return std::move(staking_type);
     }
     if (transaction->nft_ != nullptr) {
       auto nft = TonNft(td, std::move(transaction->nft_)).get_ton_nft_object(td);

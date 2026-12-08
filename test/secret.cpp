@@ -692,7 +692,7 @@ class Master final : public Actor {
       CHECK(crc64(data.as_slice()) == crc);
       auto event = make_unique<log_event::InboundSecretMessage>();
       event->chat_id = chat_id;
-      event->date = 0;
+      event->date = 1;
       event->encrypted_message = std::move(data);
       event->promise = PromiseCreator::lambda(
           [actor_id = actor_id(this), chat_id, data = event->encrypted_message.copy(), crc](Result<> result) mutable {
@@ -850,6 +850,11 @@ class Master final : public Actor {
             send_closure_later(
                 actor_, &SecretChatActor::replay_close_chat,
                 unique_ptr<log_event::CloseSecretChat>(static_cast<log_event::CloseSecretChat *>(message.release())));
+            break;
+          case log_event::SecretChatEvent::Type::AcceptSecretChat:
+            send_closure_later(
+                actor_, &SecretChatActor::replay_accept_chat,
+                unique_ptr<log_event::AcceptSecretChat>(static_cast<log_event::AcceptSecretChat *>(message.release())));
             break;
           default:
             UNREACHABLE();
@@ -1073,6 +1078,14 @@ class Master final : public Actor {
         return;
       }
     }
+    for (auto &it : unreported_messages_) {
+      if (++it.second > MAX_UNRECEIVED_TICKS) {
+        *status_ =
+            Status::Error(PSLICE() << "Result of sending of received message " << it.first << " wasn't reported");
+        Scheduler::instance()->finish();
+        return;
+      }
+    }
     if (close_chat_id_ != 0 && unreceived_messages_.empty()) {
       // all sent messages were received, so the chat can be closed
       is_closing_ = true;
@@ -1148,6 +1161,8 @@ class Master final : public Actor {
     if (it != sent_messages_.end()) {
       it->second.is_deleted = true;
       unreceived_messages_.erase(random_id);
+      // the result of sending of a deleted message isn't reported
+      unreported_messages_.erase(random_id);
     }
   }
 
@@ -1157,6 +1172,14 @@ class Master final : public Actor {
     for (auto it = unreceived_messages_.begin(); it != unreceived_messages_.end();) {
       if (sent_messages_[it->first].id == id && it->second < MAX_DELETABLE_TICKS) {
         it = unreceived_messages_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    // the result of sending of recently received messages can be not reported if they are deleted
+    for (auto it = unreported_messages_.begin(); it != unreported_messages_.end();) {
+      if (sent_messages_[it->first].id == id && it->second < MAX_DELETABLE_TICKS) {
+        it = unreported_messages_.erase(it);
       } else {
         ++it;
       }
@@ -1237,7 +1260,12 @@ class Master final : public Actor {
     answer.as_mutable_slice().fill(0);
     as<int32>(answer.as_mutable_slice().begin()) = static_cast<int32>(my_api::messages_sentEncryptedMessage::ID);
     net_query->set_ok(std::move(answer));
-    send_closure(std::move(callback), &NetQueryCallback::on_result, std::move(net_query));
+    // the answer can be received after the message is delivered and acknowledged by the other party
+    create_actor<SleepActor>("DelayedSendEncryptedResult", Random::fast(0, 50) * 0.001,
+                             [net_query = std::move(net_query), callback = std::move(callback)]() mutable {
+                               send_closure(std::move(callback), &NetQueryCallback::on_result, std::move(net_query));
+                             })
+        .release();
 
     // We can't loose updates yet :(
     auto crc = crc64(data.as_slice());
@@ -1272,6 +1300,11 @@ class Master final : public Actor {
     CHECK(it != sent_messages_.end());
     CHECK(it->second.id == narrow_cast<int32>(3 - get_link_token()));
     CHECK(it->second.text == message);
+    if (!it->second.is_received && !it->second.is_send_result_reported && !it->second.is_deleted &&
+        it->second.flush_generation == flush_generations_[it->second.id - 1]) {
+      // the result of sending of the message must be reported to the sender
+      unreported_messages_.emplace(random_id, 0);
+    }
     it->second.is_received = true;
     unreceived_messages_.erase(random_id);
 
@@ -1303,6 +1336,8 @@ class Master final : public Actor {
       return;
     }
     CHECK(it != sent_messages_.end());
+    it->second.is_send_result_reported = true;
+    unreported_messages_.erase(random_id);
     // the message is deleted and sent again as a new message
     it->second.is_deleted = true;
     unreceived_messages_.erase(random_id);
@@ -1320,6 +1355,8 @@ class Master final : public Actor {
       return;
     }
     CHECK(it != sent_messages_.end());
+    it->second.is_send_result_reported = true;
+    unreported_messages_.erase(random_id);
     // sent_messages_.erase(it);
     const auto &message = it->second;
     if (!message.is_received && !message.is_deleted && message.flush_generation == flush_generations_[message.id - 1]) {
@@ -1348,10 +1385,13 @@ class Master final : public Actor {
     int32 flush_generation = 0;
     bool is_received = false;
     bool is_deleted = false;
+    bool is_send_result_reported = false;
   };
   std::map<int64, Message> sent_messages_;
   // random_id -> number of ticks passed since the message was reported as sent
   std::map<int64, int32> unreceived_messages_;
+  // random_id -> number of ticks passed since the message was received by the other party
+  std::map<int64, int32> unreported_messages_;
 
   int32 flush_generations_[2] = {0, 0};
   bool is_closing_ = false;
